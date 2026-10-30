@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import orch_protocol as P
+from orch_protocol import brief as B
 from orch_protocol.redact import redact
 
 log = logging.getLogger("orch.store")
@@ -325,6 +326,9 @@ class Store:
                 self._db.execute("ALTER TABLE missions ADD COLUMN resume_after REAL")
             if "quota_resumes" not in mcols:
                 self._db.execute("ALTER TABLE missions ADD COLUMN quota_resumes INTEGER NOT NULL DEFAULT 0")
+            if "spec_json" not in cols:
+                # En-tête de mission structuré (orch_protocol.brief) ; NULL = prompt brut.
+                self._db.execute("ALTER TABLE jobs ADD COLUMN spec_json TEXT")
             log.info("migrated jobs columns ok")
 
     def _emit(self, db, job_id: str, kind: str, detail: str | None = None) -> int:
@@ -612,10 +616,14 @@ class Store:
         timeout_s: int | None = None,
         idempotency_key: str | None = None,
         resume_session_id: str | None = None,
+        spec: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Crée un job `queued`. Retourne (job, created). Refuse avant toute exécution
         si runner, runtime, workspace ou mode sont hors de ce que le runner a annoncé.
-        `resume_session_id` (interne, reprise pause-quota) : session runtime à poursuivre."""
+        `resume_session_id` (interne, reprise pause-quota) : session runtime à poursuivre.
+        `spec` (champs d'en-tête, cf. orch_protocol.brief) : le runner transmet alors un
+        en-tête court + brief sur disque au lieu du prompt brut. Le préambule hérité
+        « /caveman ultra — CONSIGNE GLOBALE ORCHESTRATEUR » est retiré dans tous les cas."""
         if resume_session_id is not None and not P.valid_session_id(resume_session_id):
             raise BrokerError("invalid_resume_session", "resume_session_id invalide")
         if not P.valid_id(runner_id):
@@ -635,6 +643,13 @@ class Store:
             )
         if not isinstance(prompt, str) or not prompt.strip():
             raise BrokerError("invalid_prompt", "prompt vide")
+        prompt, _ = B.strip_legacy_preamble(prompt)
+        if not prompt.strip():
+            raise BrokerError("invalid_prompt", "prompt vide une fois le préambule hérité retiré")
+        try:
+            spec = B.normalize_spec(spec, mode)
+        except B.SpecError as exc:
+            raise BrokerError(exc.code, exc.message) from exc
         if "\x00" in prompt or len(prompt) > P.MAX_PROMPT_CHARS:
             raise BrokerError("invalid_prompt", f"prompt invalide (NUL ou > {P.MAX_PROMPT_CHARS} caractères)")
         timeout_s = int(timeout_s or P.DEFAULT_TIMEOUT_S)
@@ -644,7 +659,8 @@ class Store:
             raise BrokerError("invalid_idempotency_key", "idempotency_key : 8 à 128 caractères")
 
         req_hash = hashlib.sha256(
-            json.dumps([runner_id, runtime, workspace_id, mode, timeout_s, prompt], ensure_ascii=False).encode()
+            json.dumps([runner_id, runtime, workspace_id, mode, timeout_s, prompt]
+                       + ([spec] if spec is not None else []), ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
         now = self.clock()
         with self._tx() as db:
@@ -665,13 +681,18 @@ class Store:
                 raise BrokerError("workspace_denied", f"workspace {workspace_id} absent de l'allowlist de {runner_id}")
             if mode not in wss[workspace_id].get("modes", []):
                 raise BrokerError("mode_denied", f"mode {mode} non autorisé pour le workspace {workspace_id}")
+            if spec and spec.get("continues"):
+                prev = db.execute("SELECT runner_id, workspace_id FROM jobs WHERE id=?", (spec["continues"],)).fetchone()
+                if prev is None or prev["runner_id"] != runner_id or prev["workspace_id"] != workspace_id:
+                    raise BrokerError("invalid_spec", "continues : job inconnu ou d'un autre runner/workspace")
             job_id = str(uuid.uuid4())
             db.execute(
                 """INSERT INTO jobs(id, runner_id, runtime, workspace_id, mode, prompt, prompt_chars, idem_key, idem_hash,
-                     state, timeout_s, created_at, updated_at, resume_session_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     state, timeout_s, created_at, updated_at, resume_session_id, spec_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (job_id, runner_id, runtime, workspace_id, mode, prompt, len(prompt), idempotency_key, req_hash,
-                 P.QUEUED, timeout_s, now, now, resume_session_id),
+                 P.QUEUED, timeout_s, now, now, resume_session_id,
+                 json.dumps(spec, ensure_ascii=False) if spec is not None else None),
             )
             self._log_transition(db, job_id, None, P.QUEUED, "mcp")
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -707,7 +728,7 @@ class Store:
                 self._log_transition(db, row["id"], P.QUEUED, P.CLAIMED, f"runner:{runner_id}")
                 self._emit(db, row["id"], P.EV_JOB_CLAIMED, f"pris par {runner_id}")
                 fresh = db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
-                spec = {
+                item = {
                     "protocol_version": P.PROTOCOL_VERSION,
                     "job_id": fresh["id"],
                     "fencing": fresh["fencing"],
@@ -720,8 +741,11 @@ class Store:
                 }
                 if fresh["resume_session_id"]:
                     # champ optionnel (protocole v1 inchangé : absent = nouvelle session)
-                    spec["resume_session_id"] = fresh["resume_session_id"]
-                claimed.append(spec)
+                    item["resume_session_id"] = fresh["resume_session_id"]
+                if fresh["spec_json"] is not None:
+                    # Additif : un runner ancien l'ignore et transmet le brief brut.
+                    item["spec"] = json.loads(fresh["spec_json"])
+                claimed.append(item)
             return claimed
 
     def transition(
@@ -1125,6 +1149,7 @@ class Store:
         timeout_s: int | None = None,
         prompt: str | None = None,
         idempotency_key: str | None = None,
+        spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Crée une mission + sa première tentative (un job). `completed` (exit 0)
         ne valide JAMAIS la mission : le job terminal exit 0 passe la mission en
@@ -1141,7 +1166,7 @@ class Store:
         if not 1 <= max_attempts <= P.MAX_MISSION_ATTEMPTS:
             raise BrokerError("invalid_max_attempts", f"max_attempts 1..{P.MAX_MISSION_ATTEMPTS}")
         first_prompt = prompt if isinstance(prompt, str) and prompt.strip() else objective
-        job, _ = self.create_job(runner_id, runtime, workspace_id, first_prompt, mode, timeout_s, idempotency_key)
+        job, _ = self.create_job(runner_id, runtime, workspace_id, first_prompt, mode, timeout_s, idempotency_key, spec=spec)
         now = self.clock()
         mission_id = str(uuid.uuid4())
         with self._tx() as db:
@@ -1246,7 +1271,7 @@ class Store:
             if cur is None or cur["state"] not in P.TERMINAL:
                 raise BrokerError("attempt_still_active", "la tentative en cours n'est pas terminée")
             job_spec = db.execute(
-                "SELECT runner_id, runtime, workspace_id, mode, timeout_s, error, runtime_session_id FROM jobs WHERE id=?",
+                "SELECT runner_id, runtime, workspace_id, mode, timeout_s, error, runtime_session_id, spec_json FROM jobs WHERE id=?",
                 (m["current_job_id"],),
             ).fetchone()
             prev_corrupted = bool(job_spec and isinstance(job_spec["error"], str)
@@ -1279,9 +1304,14 @@ class Store:
                     "la tentative précédente s'est arrêtée, ne refais pas les étapes déjà faites et vérifie "
                     "l'état des fichiers avant toute écriture."
                 )
+        # Retry : même en-tête que la tentative précédente, chaîné sur elle
+        # (le brief initial reste lisible sur disque, un prompt court suffit).
+        retry_spec = json.loads(job_spec["spec_json"]) if job_spec["spec_json"] is not None else None
+        if retry_spec is not None:
+            retry_spec["continues"] = m["current_job_id"]
         job, _ = self.create_job(
             job_spec["runner_id"], job_spec["runtime"], job_spec["workspace_id"],
-            next_prompt, job_spec["mode"], job_spec["timeout_s"], resume_session_id=resume_sid,
+            next_prompt, job_spec["mode"], job_spec["timeout_s"], resume_session_id=resume_sid, spec=retry_spec,
         )
         now = self.clock()
         with self._tx() as db:
@@ -1756,6 +1786,7 @@ class Store:
             "output_chars": row["output_chars"],
             "output_truncated": bool(row["output_truncated"]),
             "attempt": row["attempt"],
+            "spec": json.loads(row["spec_json"]) if row["spec_json"] is not None else None,
             # --- supervision riche : état structuré d'exécution (null = non observé)
             # telemetry_at/age : None + télémétrie null = runner sans
             # instrumentation (vieux runner) ou pas encore observé ; jamais inventé.

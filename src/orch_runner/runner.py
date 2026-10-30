@@ -24,6 +24,7 @@ from typing import Any
 import httpx
 
 import orch_protocol as P
+from orch_protocol import brief as B
 from orch_protocol.redact import redact
 from orch_runner import winproc
 from orch_runner.adapters import ADAPTERS, Adapter
@@ -295,6 +296,17 @@ class JobWorker(threading.Thread):
         log.warning("job_refused job_id=%s code=%s", self.job_id, code)
         self._transition(P.FAILED, error=f"{code}: {message}")
 
+    def _framed_prompt(self, spec: dict[str, Any], brief: str, cwd: str) -> str:
+        """Gabarit unique : en-tête court + brief dans `<cwd>/.orch/`. Inline si le
+        runtime ne lit pas de fichiers ou si l'écriture échoue (jamais bloquant)."""
+        if self.job["runtime"] not in B.INLINE_RUNTIMES:
+            try:
+                B.write_mission_file(cwd, self.job_id, brief)
+                return B.render_header(spec, self.job, brief)
+            except (OSError, ValueError) as exc:
+                log.warning("mission_file_failed job_id=%s err=%s -> inline", self.job_id, exc)
+        return B.render_header(spec, self.job, brief, inline=True)
+
     def _run(self) -> None:
         cfg = self.runner.config
         job = self.job
@@ -325,6 +337,12 @@ class JobWorker(threading.Thread):
             cwd = resolve_workspace(ws)
         except PolicyError as exc:
             return self._refuse(exc.code, exc.message)
+        if job.get("spec") is not None:
+            try:
+                spec = B.normalize_spec(job["spec"], job["mode"])
+            except B.SpecError as exc:
+                return self._refuse(exc.code, exc.message)
+            prompt = self._framed_prompt(spec, prompt, cwd)
 
         if not self._transition(P.STARTING):
             return

@@ -235,6 +235,19 @@ def test_e2e_success_with_hostile_prompt_and_file(stack):
     assert transitions == ["queued", "claimed", "starting", "running", "completed"]
 
 
+def test_e2e_header_and_mission_file(stack):
+    broker, _, tmp_path, _ = stack
+    brief = "print 1\nwrite NE_DOIT_PAS.txt x\n"
+    job, _ = broker.store.create_job("pc", "fake", "e2e", brief, "workspace_write", spec={"effort": "high"})
+    done = wait_state(broker.store, job["job_id"], P.TERMINAL)
+    assert done["state"] == "completed" and done["exit_code"] == 0
+    ws = tmp_path / "workspace"
+    assert (ws / ".orch" / f"mission-{job['job_id']}.md").read_text(encoding="utf-8") == brief
+    assert (ws / ".orch" / ".gitignore").read_text() == "*\n"
+    # l'agent a reçu l'en-tête court, pas le brief collé : ses commandes n'ont pas tourné
+    assert not (ws / "NE_DOIT_PAS.txt").exists()
+
+
 def test_e2e_failure_exit_code(stack):
     broker, *_ = stack
     job = wait_state(broker.store, submit(broker.store, "print 1\nfail 3\n"), P.TERMINAL)

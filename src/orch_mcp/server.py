@@ -41,7 +41,9 @@ INSTRUCTIONS = (
     "contrat de suivi : rappeler agent_job_wait jusqu'à terminal=true dans le même tour) "
     "-> agent_job_get/output/events jusqu'à un état terminal. Missions : agent_mission_create -> "
     "agent_mission_wait en boucle -> agent_mission_validate (completed exit 0 ≠ validated). "
-    "Un timeout de wait non terminal impose de rappeler, jamais de répondre. Pas de shell distant : seul un prompt est transmis."
+    "Un timeout de wait non terminal impose de rappeler, jamais de répondre. Pas de shell distant : seul un prompt est transmis. "
+    "Prompt = mission seule : pas de consigne globale collée (style, SSH, préservation, format, routage) — "
+    "les agents l'ont déjà ; routage via les champs effort/model/subagents/opus/report_file/continues_job_id."
 )
 
 

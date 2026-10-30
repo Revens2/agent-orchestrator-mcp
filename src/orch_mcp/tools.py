@@ -21,6 +21,21 @@ StateT = Literal["queued", "claimed", "starting", "running", "completed", "faile
 AlertSourceT = Literal["etude", "nexus"]
 AlertSeverityT = Literal["info", "warning", "critical"]
 AlertStateT = Literal["active", "acked", "resolved"]
+EffortT = Literal["low", "medium", "high", "xhigh", "max"]
+SubagentsT = Literal["oui", "non", "auto"]
+OpusT = Literal["aucun", "optionnel", "requis"]
+
+HEADER_HELP = (
+    "GABARIT (défaut, gabarit=true) : le runner écrit le prompt dans <workspace>/.orch/mission-<job_id>.md "
+    "et transmet à l'agent un en-tête court [orch] runtime/workspace/mode/effort/model/subagents/opus/"
+    "timecap/rapport + la référence du fichier. NE COLLEZ PAS de consigne globale (caveman/style, règles "
+    "SSH/BatchMode/alias, préservation git/PID, format de rapport, routage) : les instructions globales "
+    "de chaque agent (CLAUDE.md/AGENTS.md) les portent déjà ; le préambule « /caveman ultra — CONSIGNE "
+    "GLOBALE ORCHESTRATEUR » est retiré automatiquement. Le prompt = la mission seule, complète (pas de "
+    "brief tronqué). Reprise après un job (« continue ») : continues_job_id=<job précédent> + prompt court "
+    "= le delta ; le brief initial reste sur disque. Opus : optionnel par défaut (jamais bloquant) ; requis "
+    "= 1 retry puis « critique non obtenue ». N'imposez pas de modèle de sous-agent."
+)
 
 STATE_HELP = (
     "États : queued (attend le PC ; reste en file si le PC est offline), claimed (pris, pas lancé), "
@@ -33,6 +48,14 @@ STATE_HELP = (
 
 def _err(exc: BrokerError) -> dict:
     return {"error": exc.code, "message": exc.message}
+
+
+def _spec(gabarit, effort, model, subagents, opus, report_file, continues_job_id) -> dict | None:
+    """Champs d'en-tête (orch_protocol.brief) ; None = prompt brut."""
+    if not gabarit:
+        return None
+    return {"effort": effort, "model": model, "subagents": subagents, "opus": opus,
+            "report": report_file, "continues": continues_job_id}
 
 
 def register(mcp, store: Store) -> None:
@@ -97,22 +120,30 @@ def register(mcp, store: Store) -> None:
             "sérialisé) : read_only = réponse seule ; workspace_write = voie patch confinée (le Desktop "
             "propose des diffs unifiés, le runner les applique bornés au workspace, sans exécuter de commande). "
             "Fournissez idempotency_key pour qu'un retry ne crée pas un second job. "
-            + STATE_HELP
+            + HEADER_HELP + " " + STATE_HELP
         ),
     )
     async def agent_job_start(
         runner_id: Annotated[str, Field(description="Identifiant du runner (voir agent_runner_list).")],
         workspace_id: Annotated[str, Field(description="Identifiant de workspace allowlisté (pas un chemin).")],
-        prompt: Annotated[str, Field(description="Mission donnée à l'agent (texte libre, transmis intact).")],
+        prompt: Annotated[str, Field(description="Mission seule, complète (écrite sur disque par le runner) ; sans consigne globale.")],
         runtime: Annotated[RuntimeT, Field(description="Runtime d'agent à utiliser (OpenCode par défaut si omis).")] = "opencode",
         mode: Annotated[ModeT, Field(description="read_only = analyse sans écriture ; workspace_write = peut modifier le workspace.")] = "read_only",
-        timeout_s: Annotated[int | None, Field(description="Durée max en secondes (30..14400, défaut 3600).")] = None,
+        timeout_s: Annotated[int | None, Field(description="Durée max en secondes (30..14400, défaut 3600) = timecap de l'en-tête.")] = None,
         idempotency_key: Annotated[str | None, Field(description="Clé unique (8..128 car.) pour dédupliquer les retries.")] = None,
         fire_and_forget: Annotated[bool, Field(description="true = l'utilisateur demande explicitement à ne PAS attendre le résultat (lance-et-oublie) ; le contrat de suivi ne s'applique pas. Défaut false.")] = False,
+        effort: Annotated[EffortT | None, Field(description="Effort de raisonnement indiqué à l'agent (défaut : celui du runtime).")] = None,
+        model: Annotated[str | None, Field(description="Modèle principal indiqué (défaut : celui du runtime). Jamais de modèle de sous-agent.")] = None,
+        subagents: Annotated[SubagentsT | None, Field(description="Sous-agents : oui | non | auto (défaut auto).")] = None,
+        opus: Annotated[OpusT | None, Field(description="Critique Opus : aucun | optionnel (défaut, jamais bloquant) | requis (1 retry puis « critique non obtenue »).")] = None,
+        report_file: Annotated[str | None, Field(description="Fichier de rapport relatif au workspace (workspace_write seulement) ; défaut = réponse finale.")] = None,
+        continues_job_id: Annotated[str | None, Field(description="Job précédent dont ce job est la suite (même runner/workspace) : son brief reste la référence.")] = None,
+        gabarit: Annotated[bool, Field(description="false = prompt transmis brut, sans en-tête ni fichier mission. Défaut true.")] = True,
     ) -> dict:
+        spec = _spec(gabarit, effort, model, subagents, opus, report_file, continues_job_id)
         try:
             job, created = await anyio.to_thread.run_sync(
-                lambda: store.create_job(runner_id, runtime, workspace_id, prompt, mode, timeout_s, idempotency_key)
+                lambda: store.create_job(runner_id, runtime, workspace_id, prompt, mode, timeout_s, idempotency_key, spec=spec)
             )
         except BrokerError as exc:
             return _err(exc)
@@ -274,12 +305,19 @@ def register(mcp, store: Store) -> None:
         prompt: Annotated[str | None, Field(description="Prompt de la 1re tentative (défaut = objectif).")] = None,
         idempotency_key: Annotated[str | None, Field(description="Clé unique (8..128 car.).")] = None,
         fire_and_forget: Annotated[bool, Field(description="true = l'utilisateur demande explicitement à ne PAS attendre le résultat ; le contrat de suivi ne s'applique pas. Défaut false.")] = False,
+        effort: Annotated[EffortT | None, Field(description="Effort indiqué à l'agent (défaut : runtime).")] = None,
+        model: Annotated[str | None, Field(description="Modèle principal indiqué (défaut : runtime).")] = None,
+        subagents: Annotated[SubagentsT | None, Field(description="oui | non | auto (défaut auto).")] = None,
+        opus: Annotated[OpusT | None, Field(description="aucun | optionnel (défaut) | requis.")] = None,
+        report_file: Annotated[str | None, Field(description="Fichier de rapport relatif au workspace (workspace_write).")] = None,
+        gabarit: Annotated[bool, Field(description="false = prompt brut sans en-tête. Défaut true ; les retries héritent de l'en-tête.")] = True,
     ) -> dict:
+        spec = _spec(gabarit, effort, model, subagents, opus, report_file, None)
         try:
             m = await anyio.to_thread.run_sync(
                 lambda: store.create_mission(
                     objective, acceptance_criteria, max_attempts, runner_id, runtime,
-                    workspace_id, mode, timeout_s, prompt, idempotency_key,
+                    workspace_id, mode, timeout_s, prompt, idempotency_key, spec,
                 )
             )
         except BrokerError as exc:
