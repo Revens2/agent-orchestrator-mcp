@@ -67,6 +67,36 @@ def test_unknown_policy_refused():
         ADAPTERS["codex"]("x", None, "yolo")
 
 
+def test_opencode_variant_for_launch_and_probe(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from orch_runner.adapters import OpenCode
+
+    extra = {"model": "opencode/deepseek-v4.1-flash-free", "variant": "max"}
+    adapter = OpenCode("opencode.exe", extra)
+    for mode in ("read_only", "workspace_write"):
+        args = adapter.build("Reply OK.", mode, CWD, tmp_path).argv
+        assert after(args, "-m") == extra["model"]
+        assert after(args, "--variant") == "max"
+
+    monkeypatch.setattr("orch_runner.adapters.Adapter.probe", lambda self: {"available": True})
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=0, stdout='{"part":{"type":"text","text":"OK"}}\n')
+
+    monkeypatch.setattr("orch_runner.adapters.subprocess.run", run)
+    assert adapter.probe()["available"] is True
+    assert after(calls[0], "-m") == extra["model"]
+    assert after(calls[0], "--variant") == "max"
+
+
+def test_opencode_no_variant_keeps_cli_default():
+    args = argv("opencode", "read_only", extra={"model": "opencode/m"})
+    assert "--variant" not in args
+
+
 def test_config_policy(tmp_path):
     base = 'runner_id = "r1"\nbroker_url = "http://10.0.0.1:1"\n'
     (tmp_path / "a.toml").write_text(base)

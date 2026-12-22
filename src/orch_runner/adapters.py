@@ -291,7 +291,8 @@ class OpenCode(Adapter):
 
     def _model(self) -> list[str]:
         model = str(self.extra.get("model", ""))
-        return ["-m", model] if model else []
+        variant = str(self.extra.get("variant", ""))
+        return (["-m", model] if model else []) + (["--variant", variant] if variant else [])
 
     def build(self, prompt, mode, cwd, tmpdir):
         if mode not in self.MODE[self.policy]:

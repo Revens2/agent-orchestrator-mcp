@@ -72,8 +72,9 @@ workspace reste le verrou le plus fort.
 
 ### OpenCode
 
-Modèle épinglé dans `runner.toml` (`model = "opencode/muse-spark-1.3-contributor-free"`, OpenCode Zen gratuit,
+Modèle épinglé dans `runner.toml` (`model = "opencode/deepseek-v4.1-flash-free"`, `variant = "max"`, OpenCode Zen gratuit,
 auth `auth.json` du profil) : le runner ne dépend pas du modèle par défaut global d'opencode.
+Le modèle et la variante sont transmis au lancement et à la génération de contrôle (`-m`, `--variant`, CLI v1).
 `--version` ne suffit pas : au démarrage (et à chaque relance) le probe fait une génération minimale
 `Reply OK.` en agent plan ; échec → `available=false`, `reason=runtime_not_ready…`. Résultat mis en cache
 pour la session (pas d'appel LLM par heartbeat). `probe_generation = false` pour le désactiver.
